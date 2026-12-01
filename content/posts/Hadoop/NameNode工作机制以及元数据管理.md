@@ -1,8 +1,36 @@
-# 1、Daemon（守护进程）
+# 1、前情提要
+
+这篇文章 [【Hadoop01】HDFS 读写过程：从副本放置到 Pipeline 与数据校验](https://eleanora-lyh.github.io/MyLearningNotes/posts/hadoop/hdfs%E8%AF%BB%E5%86%99%E8%BF%87%E7%A8%8B/) 中，我们从宏观的视角描述了Client是如何通过NameNode和DataNode之间交互把数据成功写入的（没有深入探究写入数据之后NameNode、DataNode之间是如何维护数据的）
+
+HDFS 集群主要由**一个负责管理元数据的 NameNode** 和**多个负责保存实际数据的 DataNode** 构成：
+
+| 守护进程       | 保存内容                            | 例如，HDFS 中有文件`/data/orders.csv`                                                                                                 |
+| ---------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| 多个DataNode | 实际数据：文件切分后的 Block               | DataNode01：blk_101、blk_102
+<br/>DataNode02：blk_101
+<br/>DataNode03：blk_102<br/>                                                |
+| 一个NameNode | 元数据：文件名、目录结构、权限、文件由哪些 Block 组成等 | /data/orders.csv<br/>├── owner = user1<br/>├── permission = rw-r--<br/>├── replication = 3<br/>└── blocks = [blk_101, blk_ |
+
+**问题是：如果 NameNode 只把元数据放在内存中，一旦进程重启，文件和目录信息不就全部丢失了吗？**
+
+答：**NameNode 会把 HDFS 元数据同时维护在内存和磁盘中，并在重启或故障后恢复这些元数据**
+
+为达成持久化存储的目的，NameNode 需要两类磁盘文件：
+
+```plain
+FSImage = 某个时间点的完整元数据快照
+Edits   = FSImage 生成之后发生的元数据修改日志
+```
+
+后面会详细展开这两个文件如何产生、如何更新、如何合并，以及如何用于恢复 NameNode。
+
+> ps：如果不知道什么是守护进程详见标题二
+
+# 2、Daemon（守护进程）
 
 Daemon（守护进程）​ 就是在**后台持续运行、不直接跟用户交互**、专门负责一类职责的程序。
 
-在 HDFS 里，NameNode、DataNode、SecondaryNameNode、ResourceManager、NodeManager、JobHistoryServer 都是 daemon：
+在 HDFS 里，NameNode、DataNode、SecondaryNameNode、ResourceManager、NodeManager、JobHistoryServer 都是 daemon 守护进程角色：
 
 - **NameNode daemon**：专职**元数据管理**（目录树、文件→块映射）
 - **DataNode daemon**：专职**数据块存储**
@@ -10,9 +38,7 @@ Daemon（守护进程）​ 就是在**后台持续运行、不直接跟用户�
 
 > 它们启动后就在那一直跑着，等着别人来请求，自己不会退出。
 
-## 启停命令
-
-### 单进程管理（Daemon）
+## 1.1 单进程启停（xx --daemon start Target）
 
 daemon就是守护进程的英文，当想**精确单独管理**某个守护进程时，相关的命令都带有`daemon`。把 `start` 换成 `stop` 就是停止。这套是**在哪台机器执行，就启停哪台机器上的那个进程**，不走 SSH 远程分发。
 
@@ -36,27 +62,29 @@ daemon就是守护进程的英文，当想**精确单独管理**某个守护进�
 5294 ResourceManager
 ```
 
-### 分层启停
+## 1.2 分层启停（start-xx.sh）的使用
 
-**HDFS 层** 拉起 NameNode + 所有 DataNode + SecondaryNameNode
+分层启停本质上就是将启动的命令划分为hdf层（namenode、datanode、secondarynamenode）、yarn层（ResourceManagerNodeManager），然后通过事先写好的脚本封装相关进程的启动命令。
 
-**只能在 NameNode 所在节点执行**
+这样hdf层只需要一个命令（本质就是个脚本），而不需要`hdfs --daemon start xx`这样分三次启动namenode、datanode、secondarynamenode了。
+
+使用时，步骤如下：
+
+**只能在 NameNode 所在节点执行：HDFS 层** 拉起 NameNode + 所有 DataNode + SecondaryNameNode
 
 ```bash
 $HADOOP_HOME/sbin/start-dfs.sh
 $HADOOP_HOME/sbin/stop-dfs.sh
 ```
 
-**YARN 层**  拉起 ResourceManager + 所有 NodeManager
-
-**只能在 ResourceManager 所在节点执行**
+**只能在 ResourceManager 所在节点执行：YARN 层**  拉起 ResourceManager + 所有 NodeManager
 
 ```bash
 $HADOOP_HOME/sbin/start-yarn.sh    
 $HADOOP_HOME/sbin/stop-yarn.sh
 ```
 
-跑 MapReduce 需要同时启动 JobHistoryServer
+跑 MapReduce 需要同时启动 JobHistoryServer（这里只有一行命令就不需要封装，还是用单进程启动方式）
 
 ```bash
 # Hadoop 2.x
@@ -65,19 +93,50 @@ mr-jobhistory-daemon.sh start historyserver
 yarn --daemon start historyserver
 ```
 
-这时肯定有疑问：为什么 `start-dfs.sh`和`start-dfs.sh`可以启动其他机器上的进程，`hdfs --daemon start namenode`就无法启动其他机器上的进程？
+---
 
-因为`--daemon`是**单点的执行器**，在**当前这台机器**直接起一个 JVM，所以只对当前节点生效
+## 1.3 分层启停（start-xx.sh）原理
 
-`start-dfs.sh`和`start-dfs.sh`是**带分发能力的总控脚本**，**当前节点做调度**，通过 SSH 让整个 HDFS 集群的**其他节点各自**执行 `--daemon`命令
+这时你肯定有疑问：为什么 `start-dfs.sh`和`start-dfs.sh`可以启动其他机器上的进程，`hdfs --daemon start namenode`就无法启动其他机器上的进程？
 
+- 因为`--daemon`是**单点的执行器**，在**当前这台机器**直接起一个 JVM，所以只对当前节点生效。
+
+- `start-dfs.sh`和`start-dfs.sh`是**带分发能力的总控脚本**，**当前节点做调度**，通过 SSH 让整个 HDFS 集群的**其他节点各自**执行 `--daemon`命令，所以可以对整个 HDFS 集群生效（分发这一步**靠 SSH 实现的**）。
+
+看一下总控脚本`start-dfs.sh`的源码就很清楚了：
+
+```bash
+# 1. 先从配置里问出 NameNode 在哪几台
+NAMENODES=$("${HADOOP_HDFS_HOME}/bin/hdfs" getconf -namenodes)
+echo "Starting namenodes on [${NAMENODES}]"
+"${HADOOP_HDFS_HOME}/bin/hdfs" \
+  --workers \
+  --config "${HADOOP_CONF_DIR}" \
+  --hostnames "${NAMENODES}" \
+  --daemon start namenode          # ← 注意这里！启动namenode的底层还是使用 --daemon
+
+# 2. DataNode 直接用 workers 文件里的机器列表
+echo "Starting datanodes"
+"${HADOOP_HDFS_HOME}/bin/hdfs" \
+  --workers \
+  --config "${HADOOP_CONF_DIR}" \
+  --daemon start datanode          # ← 启动datanode的底层还是使用同样是 --daemon
+
+# 3. SecondaryNameNode 也是先 getconf 问出来再分发
+SECONDARY_NAMENODES=$("${HADOOP_HDFS_HOME}/bin/hdfs" getconf -secondarynamenodes)
+"${HADOOP_HDFS_HOME}/bin/hdfs" \
+  --workers --hostnames "${SECONDARY_NAMENODES}" \
+  --daemon start secondarynamenode
+```
+
+**关键在 `--workers` 这个参数**：它一加上，`hdfs` 命令就不再是“只管本机”，而是会**遍历 `workers` 文件里的每一行主机名，SSH 登进去，在远端再执行一次 `--daemon start xxx`**。
 
 ```plain text
 你在 node1 start-dfs.sh
    │
    ├─ 本机执行：hdfs --daemon start namenode            （node1 自己起 NameNode）
    │
-   ├─ 读 workers = [node1, node2, node3]
+   ├─ 读 workers = [node1, node2, node3]  （$HADOOP_HOME/etc/hadoop/workers 一行一个主机名，决定 DataNode 和 NodeManager 起在哪些机器）
    │     └─ ssh node1 "hdfs --daemon start datanode"    （远端起 DataNode）
    │     └─ ssh node2 "hdfs --daemon start datanode"
    │     └─ ssh node3 "hdfs --daemon start datanode"
@@ -86,12 +145,52 @@ yarn --daemon start historyserver
          └─ ssh node3 "hdfs --daemon start secondarynamenode"
 ```
 
+所以实现分层启动的必要条件可以总结为：
 
+1. **SSH 免密**：主节点要能 `ssh node2` 不输密码，否则脚本卡在密码提示上
+2. **`workers` 文件**（老版本叫 `slaves`）：`$HADOOP_HOME/etc/hadoop/workers` 一行一个主机名，决定 DataNode 和 NodeManager 起在哪些机器
+3. **各节点 Hadoop 装在同一路径、配置一致**：因为 SSH 过去执行的是 `$HADOOP_HOME/bin/hdfs`，路径不对就 `command not found`
+4. **`JAVA_HOME` 等环境变量能在远端 shell 里拿到**：通常靠 `hadoop-env.sh` 里显式 export
+
+# 3、传统Secondary NameNode checkpoint 机制
+
+这部分将的是**Hadoop 2.6/CDH 5.14** 左右、非 NameNode HA 架构下的**传统 Secondary NameNode checkpoint 机制**是如何进行HFDS数据持久化，并保证数据一致性的。
+
+## 3.1 首次搭建集群并格式化NameNode
+
+这是所有流程的起点，当管理员第一次执行`hdfs namenode -format`，NameNode 会**初始化元数据存储目录，创建初始的命名空间信息**，大致包括：
+
+```plain text
+VERSION
+fsimage_0000000000000000000
+seen_txid
+```
+
+这不是在格式化 DataNode 上的磁盘，也不是创建用户文件。它主要是在告诉 NameNode：从现在开始，你负责管理一个新的 HDFS 命名空间。
+
+> **已经投入使用的集群不能随意重新格式化 NameNode**，否则可能产生新的 cluster ID、namespace ID 等信息，导致原来的 DataNode 无法与这个 NameNode 正常匹配。
+
+- **NameNode daemon**：专职**元数据管理**（目录树、文件→块映射）
+- **DataNode daemon**：专职**数据块存储**
+- **SecondaryNameNode daemon**：专职**检查点合并
 
 | 组件            | 核心职责                                                                                                                                                   | 是否存储真实数据         |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------- |
 | **NameNode**​ | **元数据管理**：<br>1. 维护文件系统的目录树（文件名、权限、修改时间等）<br>2. 记录每个文件被切分成了哪几个 Block，以及这些 Block 存储在哪些 DataNode 上<br>3. 处理客户端的读写请求（告诉客户端去哪读/写）<br>4. 管理 DataNode 的心跳和状态 | **不存储**<br>只存元数据 |
 | **DataNode**​ | **数据块存储**：<br>1. 实际存储文件的数据块（Block）<br>2. 负责数据块的读写、校验<br>3. 定期向 NameNode 发送心跳和块报告（汇报自己有哪些块）                                                             | **存储**<br>存真实数据  |
+
+| 原笔记说法                               | 更准确的理解                                                               |
+| ----------------------------------- | -------------------------------------------------------------------- |
+| 每次操作不写 FSImage，是因为会反复加载 FSImage 到内存 | NameNode 命名空间本来就在内存中；不直接修改 FSImage，是因为反复重写完整镜像代价太高                   |
+| FSImage 保存所有 Block 位于哪些 DataNode    | FSImage 保存文件与 Block ID 的关系；Block 的 DataNode 位置主要通过 Block Report 动态重建 |
+| Secondary NameNode 是 NameNode 的备份   | Secondary NameNode 是 checkpoint 节点，不是热备或强一致性备份                       |
+| checkpoint 时 NameNode 停止记录 edits    | NameNode 滚动 edit log，并立即在新的 `edits_inprogress_*` 中继续记录               |
+| Hadoop 2.6 使用 `edits.new`           | Hadoop 2.x 通常使用带事务 ID 的 `edits_inprogress_<txid>`                    |
+| checkpoint 后文件固定改名为 `fsimage`       | Hadoop 2.x 通常生成带 transaction ID 的 `fsimage_<txid>`                   |
+| 时间到 1 小时就立即合并                       | Secondary NameNode 周期检查时间和事务数量条件，达到条件后发起 checkpoint                  |
+| 多个元数据目录就是 RAID 1                    | NameNode 多目录复制和 RAID 1 位于不同层次                                        |
+| 把 Secondary NameNode 的目录全部复制过去即可恢复  | 需要校验 cluster ID、namespace ID、transaction ID、VERSION、MD5 和 edits 连续性  |
+| 可以直接 `rm -rf` NameNode 元数据          | 仅适用于可重建的实验环境；生产环境必须先完整备份并采用正式恢复方案                                    |
 
 简单比喻：**NameNode 是“图书管理员”（知道书在哪、谁借了），DataNode 是“书架”（真正放书的地方）。**
 
