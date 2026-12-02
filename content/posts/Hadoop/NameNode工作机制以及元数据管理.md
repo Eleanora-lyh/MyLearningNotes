@@ -4,12 +4,10 @@
 
 HDFS 集群主要由**一个负责管理元数据的 NameNode** 和**多个负责保存实际数据的 DataNode** 构成：
 
-| 守护进程       | 保存内容                            | 例如，HDFS 中有文件`/data/orders.csv`                                                                                                 |
-| ---------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| 多个DataNode | 实际数据：文件切分后的 Block               | DataNode01：blk_101、blk_102
-<br/>DataNode02：blk_101
-<br/>DataNode03：blk_102<br/>                                                |
-| 一个NameNode | 元数据：文件名、目录结构、权限、文件由哪些 Block 组成等 | /data/orders.csv<br/>├── owner = user1<br/>├── permission = rw-r--<br/>├── replication = 3<br/>└── blocks = [blk_101, blk_ |
+| 守护进程       | 保存内容                                                                 | 例如，HDFS 中有文件`/data/orders.csv`                                                                                             |
+| ---------- | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| 多个DataNode | 实际数据：文件切分后的 Block<br/>DataNode02：blk_101<br/>DataNode03：blk_102<br/> | DataNode01：blk_101、blk_102                                                                                                 |
+| 一个NameNode | 元数据：文件名、目录结构、权限、文件由哪些 Block 组成等                                      | /data/orders.csv<br/>├── owner = user1<br/>├── permission = rw-r--<br/>├── replication<br/>└── blocks = [blk_101, blk_ = 3 |
 
 **问题是：如果 NameNode 只把元数据放在内存中，一旦进程重启，文件和目录信息不就全部丢失了吗？**
 
@@ -24,7 +22,7 @@ Edits   = FSImage 生成之后发生的元数据修改日志
 
 后面会详细展开这两个文件如何产生、如何更新、如何合并，以及如何用于恢复 NameNode。
 
-> ps：如果不知道什么是守护进程详见标题二
+> ps：如果不知道什么是守护进程？守护进程如何启动？详见下面的2、Daemon（守护进程）
 
 # 2、Daemon（守护进程）
 
@@ -131,7 +129,7 @@ SECONDARY_NAMENODES=$("${HADOOP_HDFS_HOME}/bin/hdfs" getconf -secondarynamenodes
 
 **关键在 `--workers` 这个参数**：它一加上，`hdfs` 命令就不再是“只管本机”，而是会**遍历 `workers` 文件里的每一行主机名，SSH 登进去，在远端再执行一次 `--daemon start xxx`**。
 
-```plain text
+```plain
 你在 node1 start-dfs.sh
    │
    ├─ 本机执行：hdfs --daemon start namenode            （node1 自己起 NameNode）
@@ -156,21 +154,227 @@ SECONDARY_NAMENODES=$("${HADOOP_HDFS_HOME}/bin/hdfs" getconf -secondarynamenodes
 
 这部分将的是**Hadoop 2.6/CDH 5.14** 左右、非 NameNode HA 架构下的**传统 Secondary NameNode checkpoint 机制**是如何进行HFDS数据持久化，并保证数据一致性的。
 
-## 3.1 首次搭建集群并格式化NameNode
+## 3.1 首次搭建集群并格式化NameNode启动
 
-这是所有流程的起点，当管理员第一次执行`hdfs namenode -format`，NameNode 会**初始化元数据存储目录，创建初始的命名空间信息**，大致包括：
+这是所有流程的起点，当管理员第一次执行`hdfs namenode -format`，其底层执行的是 `NameNode` 类的 `format` 方法，核心动作只有一件：在 dfs.namenode.name.dir 配置的目录里，初始化一套“空白但合法”的元数据。
 
-```plain text
-VERSION
-fsimage_0000000000000000000
-seen_txid
+1、创建目录结构
+
+```plain
+${dfs.namenode.name.dir}/
+├── current/
+│   ├── VERSION
+│   ├── fsimage_0000000000000000000
+│   ├── fsimage_0000000000000000000.md5
+│   ├── seen_txid
+│   └── in_use.lock
+└── image/  （fsimage 的另一个硬链接/副本，用于启动时快速加载，）
+    └── fsimage_0000000000000000000
 ```
+
+2、`VERSION` 文件
+
+```plain
+# Thu Jan 01 00:00:00 CST 2026
+namespaceID=123456789（命名空间唯一标识，NameNode 每次格式化都会生成新的）
+clusterID=CID-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx（集群唯一标识，DataNode 靠它判断“我属于哪个集群”）
+blockpoolID=BP-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx（块池 ID，HA 和多命名空间时用于区分不同 NN 的块）
+storageType=NAME_NODE
+layoutVersion=-65（元数据文件格式的版本号，升级时才会变）
+```
+
+3、`fsimage_0000000000000000000` 文件
+
+- 一个**空的命名空间**：只有根目录 `/`，没有任何用户文件
+- 事务 ID 为 `0`，表示“从零开始”
+- 附带 `.md5` 校验文件，防止镜像损坏
+
+4、`seen_txid` 文件
+
+- 记录**下一个待写入的 edits 事务 ID**
+- 格式化后内容是 `0`，表示“还没有任何编辑日志”
+
+5、`in_use.lock` 文件
+
+- 防止**同一目录被多个 NameNode 进程同时加载**
+- 启动时创建，正常退出时删除；如果异常退出，重启时会检查并提示
 
 这不是在格式化 DataNode 上的磁盘，也不是创建用户文件。它主要是在告诉 NameNode：从现在开始，你负责管理一个新的 HDFS 命名空间。
 
-> **已经投入使用的集群不能随意重新格式化 NameNode**，否则可能产生新的 cluster ID、namespace ID 等信息，导致原来的 DataNode 无法与这个 NameNode 正常匹配。
 
-- **NameNode daemon**：专职**元数据管理**（目录树、文件→块映射）
+
+### 为什么已经投入使用的集群不能随意重新格式化 NameNode？
+
+总结：**已经投入使用的集群不能随意重新格式化 NameNode**，否则可能产生新的 cluster ID、namespace ID 等信息，导致原来的 DataNode 无法与这个 NameNode 正常匹配。
+
+
+
+DataNode 在启动（文章中第二部分有守护进程启停命令）并加入集群时会进行身份校验；**客户端读取时，通常使用的是早已启动、正常提供服务的 DataNode。**
+
+链路 1：正常启动
+
+```text
+启动集群
+  ↓
+DataNode 启动，与 NameNode 握手
+  → 从 NameNode 获取集群信息：clusterID = CID-OLD
+  → DataNode读取本地 VERSION：clusterID = CID-OLD
+  → DataNode 自己比较两者（本地信息与 NameNode 返回的信息）是否一致          ┐
+  → 一致则通过；不一致则报错                                              ┘ 身份校验
+  → 继续完成初始化、向 NameNode 注册
+  → 汇报 Block，正常提供服务
+```
+
+链路 2：重新格式化后
+
+```text
+管理员执行 hdfs namenode -format
+  → NameNode 生成新 clusterID = CID-NEW
+
+DataNode 启动，与 NameNode 握手
+  → 从 NameNode 获取集群信息：clusterID = CID-OLD
+  → DataNode读取本地 VERSION：clusterID = CID-OLD
+  → DataNode 自己比较两者（本地信息与 NameNode 返回的信息）是否一致
+  → ❌ 不一致，日志报 IncompatibleClusterIDs
+  → DataNode 进程退出或拒绝服务
+```
+
+结果
+
+- DataNode **无法向新的 NameNode 注册**
+- 原有数据块虽然还在磁盘上，但 NameNode 中原来的“文件路径 → Block 列表”等关系丢失；同时，新旧集群身份不匹配，旧 DataNode 也无法正常加入。（仅让 clusterID 一致，也不能恢复这些关系）
+- 如果强行让 DataNode 重新注册（比如删掉 DataNode 的 `current` 目录），当前DataNode对应的数据块会被**全部清空**（其他DataNode还有副本，所以**不要通过删除 `current` 或手改 clusterID 来“修复”格式化问题；应优先寻找并恢复原 NameNode 元数据备份**）
+
+## 3.2 NameNode 正常启动时的元数据恢复流程
+
+在 HDFS（以及类似的分布式文件系统）中，**NameNode 的元数据**实际上由**两大部分：命名空间+块映射** 构成：
+
+| 组成部分                   | 说明                                                       | 是否持久化到磁盘（FSImage/Edits）                                   |
+| ---------------------- | -------------------------------------------------------- | --------------------------------------------------------- |
+| **命名空间（Namespace）**    | 文件系统目录树结构、文件/目录的属性（权限、修改时间、副本数等）、文件与数据块的映射关系（即每个文件包含哪些块） | ✅ 是，因为这部分数据是固定的，所以可以通过 FSImage + Edits 完整记录并持久化到硬盘        |
+| **块映射（Block Mapping）** | 每个数据块（Block）实际存储在哪些 DataNode 上（即块的位置信息）                  | ❌ 否，因为副本位置会不停变化，无法保存这种实时位置，所以这部分**不持久化**到 FSImage 或 Edits |
+
+NameNode 启动后，要经历以下阶段才能拥有**完整可用的元数据**：
+
+1. **恢复命名空间状态**：加载 FSImage 并重放 Edits​ → 得到最新命名空间状态（文件树 + 文件到块的映射）。
+2. **进入安全模式（Safemode）**：此时 NameNode 已拥有命名空间，但还不知道块的具体位置。
+3. **恢复块映射****：各个 DataNode 向 NameNode 汇报自己持有的块列表（块报告Block Report）。NameNode 根据块报告，将每个块与实际的 DataNode 地址关联起来，形成完整的**块映射表**。
+4. **退出安全模式**：此时 NameNode 才拥有**完整的元数据**（命名空间 + 块映射），可以对外提供正常的读写服务。
+
+所以，**最新命名空间状态只是 NameNode 元数据的一部分**，缺少了块位置信息，NameNode 仍然无法响应客户端的读请求（因为不知道去哪里读数据）。更详细的阶段步骤解读如下。
+
+---
+
+### 命名空间状态的恢复
+
+命名空间状态指的是文件系统目录结构、文件属性以及**文件由哪些块组成**的映射关系。已知：**最新命名空间状态 = 最新 FSImage + 该 FSImage 之后产生的所有 Edits**
+
+NameNode 启动时把本地磁盘的持久化数据通过**加载最新快照（fsimage）+ 重放增量日志（edits）** 的方式，重建出完整的、最新的**命名空间**并保存于**内存中**。
+
+- FSImage：HDFS 元数据的**完整快照**（全量备份），包含了文件系统目录树、文件属性、块位置映射等所有信息在某个时间点（TxID 1000）的状态。
+
+- Edits：因为 FSImage 不会实时更新（生成开销大），所以在它之后又会产生新的元数据操作，这些操作被记录在 **Edits 日志**​ 中
+
+，命名空间的恢复流程包含如下步骤：
+
+**1、找到最新的 FSImage**
+
+引入一个新概念 TxID（事务 ID） ：每个元数据修改操作（如创建、删除文件）都会被分配一个全局递增的事务 ID。例如，`fsimage_1000` 表示这个快照已经包含了所有 TxID ≤ 1000 的修改。
+
+定位 `fsimage_1000`，它代表截至 TxID 1000 的全量元数据（当前的fsimage已经包含截至 TxID 1000 的元数据修改）
+
+**2、把 FSImage 加载到内存**
+
+NameNode 将NameNode 将磁盘上的 FSImage 文件读入内存，解析成内存中的数据结构。
+
+加载完成后，内存中会重建出和快照时刻完全一致的文件系统树，举例如下
+
+```plain text
+/
+├── data
+│   ├── users.csv
+│   └── orders.csv
+└── logs
+```
+
+这代表在 TxID 1000 时，HDFS 的根目录下有 `data` 和 `logs` 两个子目录，`data` 下有 `users.csv` 和 `orders.csv`（**此时内存状态是“过去”的**——它只反映到 TxID 1000，之后的修改还没体现）
+
+**3、重放 FSImage 之后的 Edits**
+
+磁盘上可能存在 `edits_1001-1200` 这样的文件，它记录了从 TxID 1001 到 1200 的所有元数据操作（共 200 个）。
+
+NameNode 会严格按照事务 ID 的顺序，将日志中的操作**重新执行一遍**，应用到内存中的目录树上。
+
+```plain text
+TxID 1001：创建 /data/products.csv → 内存中 data 目录下新增该文件。
+TxID 1002：删除 /logs/old.log → 内存中 logs 目录下的 old.log 被移除。
+TxID 1003：修改 /data/users.csv 权限 → 更新该文件的权限属性。
+...
+TxID 1200：重命名某个文件
+```
+
+重放结束后，内存中的目录树就**精确恢复到 TxID 1200 时的状态**，也就是最新的命名空间状态。此时 NameNode 拥有了完整的、最新的命名空间状态。
+
+**4、创建新的日志段**
+
+当 Edits 重放完成后，进入安全模式之前（或同时）的这个重放期间产生的任何新操作（如果有的话）不会被记录到旧的 edits 文件中，而是直接写入新的 edits_inprogress，保证日志连续性。
+
+具体来说，此时NameNode 会创建一个新的日志文件，命名为 `edits_inprogress_0000000000000001201`（或简写为 `edits_inprogress_1201`）。这个文件用于记录 TxID 1201 及以后的所有新的元数据操作。同时，旧的 Edits 日志（如 `edits_1001-1200`）可以被归档或合并，以便下次启动时使用。
+
+整体流程可以总结如下：
+
+```plain text
+fsimage_1000
+       │
+       ▼
+加载到内存  → 得到 TxID 1000 时的目录树
+       │
+       ▼
+重放 edits_1001-1200  → 依次应用 200 个操作
+       │
+       ▼
+获得 TxID 1200 时的完整命名空间状态（最新状态）
+       │
+       ▼
+创建 edits_inprogress_1201  → 记录重放期间的操作
+```
+
+### 进入安全模式，标志命名空间已恢复
+
+命名空间恢复完成后会进入安全模式（Safemode），这个保护状态是命名空间已就绪，但块映射尚未开始或未完成的临界点。此时 NameNode 已拥有命名空间，但还不知道块的具体位置。
+
+### 块映射的恢复
+
+FSImage 可以告诉 NameNode：`/data/orders.csv 使用了 blk_101、blk_102`，但由于可能发生如下事件Block的副本位置就会不停变化：
+
+- DataNode 可能宕机；
+
+- 磁盘可能损坏；
+
+- Balancer 可能移动 Block；
+
+- NameNode 可能创建新副本；
+
+- 某些副本可能被删除。
+
+**所以块位置信息是动态构建的，无法持久化到磁盘**，需要FSImage/Edits之外的另一套恢复流程。
+
+1、DataNode 启动，向 NameNode 注册
+
+2、DataNode 向 NameNode 发送完整 Block Report（自己持有的块列表）
+
+3、**重建块映射**：NameNode 根据块报告，在内存中将每个块与实际的 DataNode 地址关联起来，形成完整的**块映射表**。
+
+4、DataNode 后续通过心跳和增量 Block Report 持续报告状态
+
+### 退出安全模式，标志所有恢复进度完成
+
+当NameNode收到了DataNode所有的块报告后，或DataNode满足最小副本条件（默认情况下，当 99.9% 的块至少达到其最小副本数），此时NameNode 拥有**完整的元数据**（命名空间 + 块映射）就会退出安全模式，并对外提供正常的读写服务。
+
+
+
+**NameNode daemon**：专职**元数据管理**（目录树、文件→块映射）
+
 - **DataNode daemon**：专职**数据块存储**
 - **SecondaryNameNode daemon**：专职**检查点合并
 
