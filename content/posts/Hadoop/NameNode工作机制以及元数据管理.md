@@ -1,6 +1,6 @@
 ---
-title: "【Hadoop02】NameNode 工作机制与元数据管理：从持久化到恢复"
-date: 2026-12-03T16:28:11+08:00
+title: "【Hadoop02】详解HDFS中NameNode的工作机制与元数据管理：从持久化到恢复"
+date: 2026-12-03T18:28:11+08:00
 draft: false
 tags: ["Hadoop", "HDFS", "NameNode", "FSImage", "Edits", "Checkpoint"]
 categories: ["Hadoop"]
@@ -698,7 +698,7 @@ NameNode 的配置项 `dfs.namenode.name.dir` 支持配置多个目录（用逗�
   2. 启动 NameNode（此时是空的文件系统）。
   3. 启动所有 DataNode。DataNode 启动后会向 NameNode 发送 **块报告（Block Report）**，汇报自己节点上存储了哪些数据块。
   4. NameNode 根据所有 DataNode 的块报告，重新构建出文件与块的映射关系。
-  5- **注意**：这种方法会丢失所有目录结构、文件权限和文件名，HDFS 会将所有块重新组合成类似 `/lost+found` 下的文件，需要手动恢复，且无法保证文件内容的顺序和完整性。这是万不得已的兜底方案。
+     5- **注意**：这种方法会丢失所有目录结构、文件权限和文件名，HDFS 会将所有块重新组合成类似 `/lost+found` 下的文件，需要手动恢复，且无法保证文件内容的顺序和完整性。这是万不得已的兜底方案。
 
 # 4、Hadoop 3 HA 架构下有什么不同
 
