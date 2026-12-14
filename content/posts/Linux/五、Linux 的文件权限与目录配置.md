@@ -1,6 +1,6 @@
 ---
 title: "五、Linux 的文件权限与目录配置"
-date: 2024-04-02T10:00:00+08:00
+date: 2026-04-29T14:19:00+08:00
 draft: false
 tags: ["Linux", "文件权限", "目录配置", "权限管理"]
 categories: ["Linux"]
@@ -21,9 +21,7 @@ Linux是个多用户多任务的系统，因此可能常常会有多人同时使
 | 个人的密码                 | /etc/shadow |
 | 群组名称                  | /etc/group  |
 
-<img src="./assets/2025-11-24-13-20-55-image.png" title="" alt="" data-align="center">
-
-## 5.2、文件权限概念
+<img title="" src="./assets/436f12baea50f0da57b11938943a8a2ac29dd0a9.png" alt="" data-align="center">
 
 root基本上是不受系统的权限所限制的， 所以无论文件权限为何，默认root都可以存取
 
@@ -55,7 +53,7 @@ drwx------  2 root root 4096 Jan  7  2025 .ssh
 
 - 第一栏：drwxr-xr-x 文件的类型与权限（permission），占10个字符
 
-![](./assets/2026-03-19-14-59-16-image.png)
+![](./assets/962fbc1799d7c6193cf28a313086d400957e4791.png)
 
 每个文件的属性由左边第一部分的 10 个字符来确定，第 **1** 位确定文件类型
 
