@@ -11,13 +11,13 @@ description: "介绍 Spark 的累加器与广播变量，讲解 RDD 分区级算
 
 ## 1.1 引入：为什么 Spark 需要共享变量？
 
-在集群模式下，Spark 会序列化传给 RDD 操作的函数及其捕获的变量，Executor 上的 Task 使用反序列化后的闭包执行。这就是 Spark 的**闭包序列化机制**。Task 修改的是自己的**本地变量副本**，不会回写 Driver 端的原始变量。
+在集群模式下，Spark 会序列化传给 RDD 操作的函数及其捕获的变量，Executor 上的 Task 使用反序列化后的闭包执行。这就是 Spark 的**闭包序列化机制**。此时Task 修改的是自己的**本地变量副本**，不会回写 Driver 端的原始变量。
 
 但是，有时候需要在多个任务之间共享变量，或者在任务(Task)和任务控制节点(Driver Program)之间共享变量。
 
 Spark 的累加器（Accumulator）和广播变量（Broadcast Variable），就是 Spark 提供的两种特殊的**共享变量**机制。
 
-理解它们之前，最重要的是先搞清楚一个问题：
+理解它们之前，最重要的是先搞清楚一个问题：为什么多个任务之间的变量不能共享？
 
 ### 普通程序中，变量可以直接共享
 
@@ -39,7 +39,7 @@ print(counter)  # 2
 
 ### Spark 是分布式执行的
 
-Spark 的 Driver 负责构建任务，Executor 负责执行任务。
+Spark 的 Driver 负责构建任务，Executor 负责执行任务。代码看着是同一个变量，但Spark 的**闭包序列化机制**使得Executor上用的同名变量是其副本。
 
 例如：
 
@@ -75,28 +75,27 @@ println(counter) // 通常输出 0，而不是 2
 
 这就引出了两个需求：
 
-- **累加器**：Executor 处理数据时，如何将统计信息汇总给 Driver？
+- **累加器**：Executor 处理数据时，如何**将统计信息汇总**给 Driver？
 
-- **广播变量**：Driver 如何高效地把一份大型只读数据提供给多个 Executor？
+- **广播变量**：Driver 如何**高效地**把一份大型只读数据提供给多个 Executor？
+
+两者都是 Spark 的共享变量机制，但方向相反、用途不同。累加器是 Executor 向 Driver 的**只写汇总**，用于统计计数；广播变量是 Driver 向 Executor 的**只读分发**，用于共享大变量；
 
 ## 1.2 累加器
 
 假设我们正在处理一个包含大量记录的 RDD，我们希望统计：
 
-- 有多少条记录格式错误？
-
-- 有多少条记录被过滤？
-
-- 有多少条记录处理成功？
+- 有多少条记录的格式是非法的（不是数字就标记为格式错误）？
 
 通过spark执行必然会出现多个Task，**累加器允许多个 Task 对同一个逻辑变量贡献增量**，Spark 再将这些增量汇总，使 Driver 能够读取最终结果。
 
 ```scala
-val invalidCount = sc.longAccumulator("InvalidRecords") //累加器的定义
+val invalidCount = sc.longAccumulator("InvalidRecords") //定义累加器的
 val data = Seq("100", "200", "abc", "300", "xyz")
 val rdd = sc.parallelize(data, 2)
 
 val result = rdd.flatMap { value =>
+  // 如果非空且是数字，则赋值为数字，否则赋值None
   val parsed =
     if (value.nonEmpty && value.forall(_.isDigit)) {
       try Some(value.toInt)
@@ -106,8 +105,9 @@ val result = rdd.flatMap { value =>
     } else {
       None
     }
-
+  // 如果是None则invalidCount
   if (parsed.isEmpty) invalidCount.add(1L)
+  // 同时返回合法的记录
   parsed
 }.collect()
 
@@ -115,7 +115,7 @@ println(result.toList)   // List(100, 200, 300)
 println(invalidCount.value) // 2
 ```
 
-这个例子只接受不带符号、且能解析为 `Int` 的数字字符串。像 `2147483648` 这样超出 `Int` 范围的字符串，也会计入无效记录，而不是让 Task 因解析失败而退出。
+> 注：这个例子只接受不带符号、且能解析为 `Int` 的数字字符串。像 `2147483648` 这样超出 `Int` 范围的字符串，也会计入无效记录，而不是让 Task 因解析失败而退出。
 
 执行过程：
 
@@ -147,11 +147,14 @@ flowchart TD
 
 ### 1.2.1 累加器原理：三阶段聚合
 
-| 阶段        | 发生位置       | 主要操作                                    |
-| --------- | ---------- | --------------------------------------- |
-| **初始化**​  | Driver     | 创建累加器并注册，分配唯一 ID，定义聚合逻辑（如加法）            |
-| **局部聚合**​ | 各 Executor | 各 Task 反序列化得到独立的**零值副本**，在本地累加          |
-| **全局合并**​ | Driver     | 任务完成后，Driver 将所有局部结果通过 `merge()` 合并为最终值 |
+现在看下累加器变量是怎么实现在各自的Task内局部聚合，并最终合并到Driver中。整个过程分为三个阶段：
+
+| 阶段          | 发生位置       | 主要操作                                                                |
+| ----------- | ---------- | ------------------------------------------------------------------- |
+| **初始化**​    | Driver     | 创建累加器并注册，分配唯一 ID，定义聚合逻辑（如加法）                                        |
+| **生成零值副本**​ | Driver     | 当 DAGScheduler 将 Task 序列化发送到 Executor 时，会调用累加器的 `copyAndReset()` 方法 |
+| **局部聚合**​   | 各 Executor | 各 Task 反序列化得到独立的**零值副本**，在本地累加                                      |
+| **全局合并**​   | Driver     | 任务完成后，Driver 将所有局部结果通过 `merge()` 合并为最终值                             |
 
 #### 初始化
 
@@ -168,61 +171,60 @@ println(invalidCount.value) // 0
 
 - `invalidCount.value` 在 Driver 中读取当前累计值。
 
-创建累加器时，Spark 内部会为它分配一个 ID用于唯一标识逻辑累加器`invalidCount`，并在 Driver 端进行注册。同一累加器的不同 Task 副本保留相同的逻辑 ID，以便 Driver 识别并合并。
+创建累加器时，Spark 内部会为它分配一个 ID用于唯一标识 逻辑累加器`invalidCount`，并在 Driver 端进行注册。同一累加器的不同 Task 副本保留相同的逻辑 ID，这样后续在 Driver 中就可以凭此ID识别合并各Task副本的值。
 
-累加器不仅保存一个数值，还需要知道如何进行更新和合并。所以初始化时还定义了聚合行为，并通过 `AccumulatorV2[IN, OUT]` 抽象定义这些操作。
+#### Task序列化前：生成零值副本
 
-| 方法               | 作用            |
-| ---------------- | ------------- |
-| `isZero`         | 判断当前是否为零值状态   |
-| `copy()`         | 创建当前累加器的独立副本  |
-| `reset()`        | 将累加器重置到零值状态   |
-| `copyAndReset()` | 复制累加器并重置为零值   |
-| `add(v)`         | 将输入值加入本地累加器   |
-| `merge(other)`   | 合并另一个累加器的局部结果 |
-| `value`          | 读取累加器当前结果     |
+累加器不仅保存一个数值，还需要知道如何进行更新和合并。所以初始化时会通过 `AccumulatorV2[IN, OUT]` 抽象类定义这些操作
 
-对于 `LongAccumulator`，这些操作可以简单理解为：
-
-```
-add(3L)       // 当前值增加 3
-merge(other)  // 当前值加上 other 的值
-value         // 返回当前累计值
+```scala
+abstract class AccumulatorV2[IN, OUT] extends Serializable
 ```
 
-其中 `copyAndReset()` 的默认实现逻辑大致如下：
+其中`IN` 和 `OUT` 是两个泛型：
 
-```
-def copyAndReset(): AccumulatorV2[IN, OUT] = {
-  val copyAcc = copy()
-  copyAcc.reset()
-  copyAcc
-}
-```
+- **`IN`**：输入类型，即 `add(IN)` 接收的参数类型。表示每次更新时传入的数据类型。
+- **`OUT`**：输出类型，即 `value` 返回的类型。表示最终聚合结果的类型。
 
-Driver 在序列化累加器时调用 `copyAndReset()`，让 Task 拿到的副本拥有独立的状态，并从零值开始累加。
+**举例**：
 
-#### 局部聚合
+- 统计错误记录数：`IN = Long`，`OUT = Long`（每次加 1，最终返回总数）
+- 求平均值：`IN = Double`（每次添加一个值），`OUT = (Double, Long)`（返回总和和计数）
+- 收集所有错误日志：`IN = String`，`OUT = List[String]`
 
-累加器的更新**不会实时同步**回 Driver。Task 先在本地累加，完成后随任务结果上报局部更新，Driver 再根据任务状态决定是否合并。
+`AccumulatorV2[IN, OUT]`抽象类定义了如下方法（如果自定义累加器则必须实现它们）：
 
-如果所有 Task 都直接修改 Driver 中的同一个变量，就会面临两个问题：
+| 方法                              | 作用                              |
+| ------------------------------- | ------------------------------- |
+| `isZero: Boolean`               | 判断当前是否为零值状态                     |
+| `copy(): AccumulatorV2`         | 复制当前累加器                         |
+| `reset()`                       | 重置累加器为零值                        |
+| `copyAndReset(): AccumulatorV2` | 复制累加器并重置为零值（用于 Task 序列化时生成零值副本） |
+| `add(IN)`                       | 向累加器添加值（在 Executor 端调用）         |
+| `merge(AccumulatorV2)`          | 合并另一个同类型累加器（在 Driver 端调用）       |
+| `value: OUT`                    | 返回当前累加器的值（在 Driver 端读取）         |
 
-- 跨进程访问成本：每次更新都需要跨网络通信。
+其中 `add` 和 `merge` 是最核心的两个方法：
 
-- 并发更新问题：多个 Task 同时修改同一状态，需要同步协调。
+- `add` 定义了**局部聚合逻辑**（每个 Task 内如何累加）
+- `merge` 定义了**全局合并逻辑**（Driver 如何把多个 Task 的结果合并）
 
-通过本地副本，Spark 避免了这种逐条远程更新。
+> 在 Spark 2.x 之后，旧的 `Accumulator` 被废弃，取而代之的就是 `AccumulatorV2`。自定义累加器必须**继承这个抽象类**，并实现其中定义的抽象方法，然后通过 `SparkContext.register()` 注册才能使用。
 
-所以Task 在处理数据时执行：`invalidCount.add(1L)`时，它不会立即通过网络通知 Driver。
+当 DAGScheduler 将 Task 序列化发送到 Executor 时，会调用累加器的 `copyAndReset()` 方法。给**每个 Task 的是一个全新的、零值的累加器副本**，与主累加器逻辑 ID 相同，但状态独立。这保证了 Task 之间无竞争条件。
 
-- Task 在本地累加器副本中更新数值。
+#### 局部聚合（Executor 端，Task 内）
 
-- Task 执行结束时，Spark 收集该 Task 的累加器更新。
+Executor 端各个Task 内反序列化得到**一个全新的、零值的累加器副本**，与主累加器逻辑 ID 相同，但状态独立。
 
-- 更新随任务完成信息返回调度端。
+Task 执行用户函数，调用 `invalidCount.add(1L)`
 
-- Driver 根据任务状态和累加器 ID 处理更新。
+- Task 1 处理分区 0：无累加
+- Task 2 处理分区 1：`add(1L)`, `add(1L)` → `invalidCount=2`
+
+每个 Task 只修改自己的副本，互不干扰。这就是**局部聚合**。
+
+Task 完成后，将累加器副本的更新（序列化后）随任务结果发送回 Driver。Driver 根据累加器的逻辑 ID，找到对应的主累加器。
 
 除此之外，Executor 的心跳机制也可以携带任务指标的中间更新，供调度器和 Spark UI 使用。但必须区分两种信息：
 
@@ -239,7 +241,7 @@ Action 执行期间，`acc.value` 可能只包含已经合并的部分更新。�
 
 Driver 合并时依靠累加器对象之间的 `merge()`方法，由于Spark 的 Task 是并行执行的，完成顺序不确定，同时 Driver 接收局部结果的顺序也不一定固定。所以如果聚合操作依赖顺序，就可能导致同一批数据在不同运行中得到不同结果。
 
-这要求聚合逻辑在数学上满足以下三条代数定律：
+**这要求聚合逻辑在数学上满足以下三条代数定律**：
 
 - **交换律**：`a.merge(b) ≡ b.merge(a)`
 
@@ -247,26 +249,69 @@ Driver 合并时依靠累加器对象之间的 `merge()`方法，由于Spark 的
 
 - **零值单位元**：`a merge zero == a`
 
-不满足这些定律的操作（比如**求平均值**，因为 `(a+b)/2` 不满足结合律）**不能直接用作累加器**。
+不满足这些定律的操作（比如**求平均值**，因为 `(a+b)/2` 不满足结合律）**不能直接用作累加器**。只能通过自定义累加器来保证分布式下的平均值是准确的，详见后面的小节。
 
-### 1.2.2 自定义累加器
+#### 为什么这样设计？
 
-下面使用 `AccumulatorV2` 实现一个同时统计总和与数量的累加器，进一步理解 `add()`、`copyAndReset()` 和 `merge()` 的关系。
+如果所有 Task 都直接修改 Driver 中的同一个变量，就会面临两个问题：
+
+- 跨进程访问成本：每次更新都需要跨网络通信。
+
+- 并发更新问题：多个 Task 同时修改同一状态，需要同步协调。
+
+通过本地副本，Spark 避免了这种逐条远程更新。
+
+所以Task 在处理数据时执行：`invalidCount.add(1L)`时，它不会立即通过网络通知 Driver。
+
+### 1.2.2 内置累加器
+
+Spark 提供了几种常用的内置累加器，通过 `SparkContext` 的方法创建：
+
+| 方法                                  | 类型                         | 初始值    | 用途            |
+| ----------------------------------- | -------------------------- | ------ | ------------- |
+| `sc.longAccumulator(name)`          | `LongAccumulator`          | 0L     | 计数（如错误记录数）    |
+| `sc.doubleAccumulator(name)`        | `DoubleAccumulator`        | 0.0    | 求和（如总金额）      |
+| `sc.collectionAccumulator[T](name)` | `CollectionAccumulator[T]` | 空 List | 收集元素（如错误日志列表） |
+| `sc.namedAccumulators`              | 批量创建                       | -      | 一次创建多个命名累加器   |
+
+**使用示例：**
+
+```scala
+val longAcc = sc.longAccumulator("ErrorCount")
+val doubleAcc = sc.doubleAccumulator("TotalAmount")
+val listAcc = sc.collectionAccumulator[String]("ErrorLogs")
+
+rdd.foreach { x =>
+  if (x < 0) {
+    longAcc.add(1L)
+    doubleAcc.add(x.toDouble)
+    listAcc.add(s"Negative value: $x")
+  }
+}
+```
+
+### 1.2.3自定义累加器
+
+除了上面的内置累加器，其他跨Task需要聚合的统计就只能使用自定义的累加器。比如**求平均值**，因为 `(a+b)/2` 不满足结合律）**不能直接用作累加器**。
+
+但是可以通过自定义累加器实现抽象类`AccumulatorV2`的方法实现，分别统计总和与数量的累加量，现在看下 `add()`、`copyAndReset()` 和 `merge()` 之间是如何协作的。
+
+#### 定义
 
 ```scala
 import org.apache.spark.util.AccumulatorV2
-
+// 自定义累加器，IN为Long类型接收新数，OUT为(Long, Long)分别表示sum, count
 class AverageAccumulator
   extends AccumulatorV2[Long, (Long, Long)] {
-
+  // 平均值=总值/计数，既然平均值不能merge就分别merge总值和计数
   private var sum = 0L
   private var count = 0L
 
-  // 判断是否处于零值状态
+  // 定义判断是否处于零值状态
   override def isZero: Boolean =
     sum == 0L && count == 0L
 
-  // 创建独立副本
+  // 定义创建独立副本
   override def copy(): AverageAccumulator = {
     val acc = new AverageAccumulator()
     acc.sum = this.sum
@@ -274,19 +319,19 @@ class AverageAccumulator
     acc
   }
 
-  // 重置为零值
+  // 定义重置为零值
   override def reset(): Unit = {
     sum = 0L
     count = 0L
   }
 
-  // Task 本地更新
+  // 定义局部聚合：Task的本地更新
   override def add(v: Long): Unit = {
     sum += v
     count += 1L
   }
 
-  // Driver 合并局部结果
+  // 定义全局聚合：Driver合并局部结果
   override def merge(
       other: AccumulatorV2[Long, (Long, Long)]
   ): Unit = {
@@ -295,30 +340,43 @@ class AverageAccumulator
     count += otherCount
   }
 
-  // Driver 读取结果
+  // 定义取值：Driver 读取结果
   override def value: (Long, Long) =
     (sum, count)
 }
 ```
 
-使用方式：
+这里需要特别注意：
+
+- `add()` 接收的是单条输入数据。
+
+- `merge()` 接收的是另一个累加器的局部聚合状态。
+
+- `copy()` 必须创建独立副本。如果内部包含可变集合，也需要正确复制这些集合，避免不同副本共享可变状态。
+
+- 空输入没有平均值。示例用 `None` 表示无数据，避免直接用 `0.0 / 0` 得到 `NaN`。
+
+- 这里自定义累加器是为了展示实现原理；Spark 内置的 `LongAccumulator` 已提供 `sum`、`count` 和 `avg`。真实业务中精确计算平均值，应该优先使用 RDD 的 `aggregate()` 或 DataFrame 的 `avg()`。
+
+#### 使用
 
 ```scala
+// 实例化一个平均值累加器
 val avgAcc = new AverageAccumulator()
-
+// 注册到Driver，分配唯一 ID
 sc.register(avgAcc, "AverageAccumulator")
-
+// 构造测试数据，将其分布到两个分区
 val rdd = sc.parallelize(
   Seq(10L, 20L, 30L, 40L),
   2
 )
-
+// 执行Action，将数据丢给个分区执行自定义累加器
 rdd.foreach { x =>
   avgAcc.add(x)
 }
-
+// 取出累加器的sum和count
 val (sum, count) = avgAcc.value
-
+// 计算平均值
 val average = if (count == 0L) None else Some(sum.toDouble / count)
 
 println(s"sum = $sum")
@@ -334,19 +392,63 @@ count = 4
 average = 25.0
 ```
 
-这里需要特别注意：
+注意：自定义累加器时 `sc.longAccumulator("InvalidRecords")` 内部已经帮你调用了 `register()`，等价于
 
-- `add()` 接收的是单条输入数据。
+```scala
+val invalidCount = new LongAccumulator
+sc.register(invalidCount, "InvalidRecords")  // 内置方法已经帮你做了
+```
 
-- `merge()` 接收的是另一个累加器的局部聚合状态。
+Spark **不知道你什么时候创建自定义累加器、也不知道它的类型**，所以无法自动注册。你必须显式告诉 SparkContext：“这个累加器要参与分布式计算，请给它分配 ID 并纳入管理。”
 
-- `copy()` 必须创建独立副本。如果内部包含可变集合，也需要正确复制这些集合，避免不同副本共享可变状态。
+```scala
+// 实例化一个平均值累加器
+val avgAcc = new AverageAccumulator()
+// 注册到Driver，分配唯一 ID
+sc.register(avgAcc, "AverageAccumulator")
+```
 
-- 空输入没有平均值。示例用 `None` 表示无数据，避免直接用 `0.0 / 0` 得到 `NaN`。
+如果不注册，累加器就只是一个普通的本地对象，`add()` 只会修改本地副本，Driver 永远不会收集它的更新。
 
-- 这里自定义累加器是为了展示实现原理；Spark 内置的 `LongAccumulator` 已提供 `sum`、`count` 和 `avg`。真实业务中精确计算平均值，应该优先使用 RDD 的 `aggregate()` 或 DataFrame 的 `avg()`。
+#### AccumulatorV2抽象类
 
-### 1.2.3 累加器特点
+看完上面自定义累加器的过程，你可能会有疑惑：为什么累加器是通过抽象类来实现而不是接口？学过后端的同学估计面试的时候都背过这个答案：
+
+| 维度          | 接口（Interface / Trait）                     | 抽象类（Abstract Class）            |
+| ----------- | ----------------------------------------- | ------------------------------ |
+| **设计目的**​   | 定义 **（can-do），适合定义不同类型对象都能具备的能力**（API 规范） | 定义 **“（is-a），适合具有共同状态和实现的对象”** |
+| **方法实现**​   | 可以有抽象方法<br/>default、static修饰的具体方法         | 可以有抽象方法<br/>任何具体方法             |
+| **字段**​     | 接口不能有实例字段（只有 static final）                | 可以有实例字段                        |
+| **构造参数**​   | 不能有构造参数                                   | 可以有构造参数（主构造器）                  |
+| **继承/实现**​  | 类可以实现多个接口（多继承）                            | 类只能继承一个抽象类（单继承）                |
+| **初始化时机**​  | 由实现类决定                                    | 实例化子类时先初始化父类                   |
+| **典型使用场景**​ | 定义跨家族的能力（如 `Serializable`、`Runnable`）     | 为一组相关类提供公共基类和默认行为              |
+
+结合自定义累加器的实现过程，就能得出结论了：
+
+- 状态管理
+  
+  - 累加器必须维护内部状态（如 `private var sum: Double`），抽象类可以直接定义字段，而接口（在 Java 中）不能。
+
+- 生命周期方法
+  
+  - `AccumulatorV2` 定义了一系列与容错和序列化相关的方法：
+    
+    - `copyAndReset()`：在 Task 序列化时，为每个 Task 生成一个**独立的零值副本**。这是实现 exactly-once 的关键——每个 Task 只修改自己的副本，互不影响。
+    
+    - `merge()`：Driver 端合并多个 Task 的副本。通过 `TaskAttempt` 去重，保证同一个 Task 的多次 Attempt 只合并一次。
+    
+    - `isZero`、`reset`、`copy`：支持状态重置和复制，确保容错时状态正确。
+  
+  - 而接口（在 Java 中）不能有具体方法，无法保证生命周期的正确
+
+- 模板方法模式
+  
+  - `AccumulatorV2` 将通用的注册、序列化逻辑放在抽象类中，子类只需实现核心聚合逻辑（`add`、`merge`、`value`）。这降低了自定义累加器的门槛。
+  
+  - 虽然接口也可以写抽象类，但是前两条已经否决了接口无法实现。
+
+### 1.2.4 累加器特点
 
 | 特点          | 说明                                     |
 | ----------- | -------------------------------------- |
@@ -367,9 +469,7 @@ average = 25.0
 
 举例：
 
-`map` 是 Transformation，不会立即执行，只有被 Action（`count`、`collect`）触发才会计算
-
-由于 `mapped` 没有被 `cache()`，两次 Action 都会重新执行从 `rdd` 开始的整个血缘链，导致 `map` 被执行两次，累加器加了两次。
+`map` 是 Transformation，不会立即执行，只有被 Action（`count`、`collect`）触发才会计算。由于 `mapped` 没有被 `cache()`，两次 Action 都会重新执行从 `rdd` 开始的整个血缘链，导致 `map` 被执行两次，累加器加了两次。
 
 ```scala
 val counter = sc.longAccumulator("Counter")
@@ -385,121 +485,195 @@ println(counter.value) // 输出 6
 
 除了多次 Action，缓存分区丢失或 Stage 重跑也可能触发重算，`cache()` 不能保证只算一次。反过来，`take(n)` 可能只遍历部分分区和记录，也不保证处理整个 RDD。
 
-#### 累加器的容错核心
+#### 累加器的容错核心 exactly-once
 
-任务失败重试、推测执行或 Stage 重算时，同一个分区的代码可能执行多次。以 [Spark 3.5.7 的结果任务](https://github.com/apache/spark/blob/v3.5.7/core/src/main/scala/org/apache/spark/scheduler/DAGScheduler.scala#L1849) 为例，Driver 会检查该任务的输出是否已经接收，只在首次接收成功结果时合并其更新，而不是按任务尝试编号去重。
+**exactly-once**​ 是分布式系统中的一个一致性保证级别，指的是：**每条数据或每个操作，在系统整个处理生命周期中，只会被成功处理一次，不会因为重试、故障、重复提交而导致结果重复或丢失。**
 
-> Exactly-once 指累加器更新只合并一次，不代表任务代码只执行一次，也不保证任务中的外部写入等副作用只发生一次。
+在 Spark 累加器的语境下，它的含义是：
+
+Spark 保证：在 Action 中使用的累加器，**每个 Task 的更新只会被合并到最终结果中一次**。即使该 Task 失败重试、推测执行，Driver 也不会重复计算同一个 Task 的多次 Attempt 的更新，只在首次接收成功结果时合并其更新。
+
+> ⚠️ 注意：这个保证**仅限于 Action 中的累加器**。Transformation 中的累加器因为惰性计算可能被多次触发，不保证 exactly-once。
+
+那么Spark 累加器如何实现 exactly-once？
+
+Driver 端以 `TaskAttemptNumber`（或 `TaskAttemptID`）为键，对来自同一个 Task 的多个 Attempt 的更新进行**去重合并**。
+
+只有成功完成的 Task 的更新才会被计入，失败 Attempt 的更新会被丢弃。因此，即使 Task 重试，累加器的值也不会因为重试而增加。
+
+> **对比其他语义：**
+> 
+> - **at-most-once（最多一次）**：数据可能丢失，但不会重复。
+> - **at-least-once（至少一次）**：数据不会丢失，但可能重复（如 Kafka 的默认消费语义）。
+> - **exactly-once（精确一次）**：既不丢失也不重复，是最高级别的一致性保证。
 
 ### 1.2.4 使用建议
 
-- 统计处理过程中发生的事件（如错误记录数）：可以放在 Transformation 中，但需知晓可能被多次执行（适合近似统计或调试）。最好不通过累加器完成正式业务聚合
-- 精确计数：优先使用 `filter().count()`、`reduce()` 或 DataFrame 聚合。
-- 如果只需要监控一次 Action，且能把更新直接放在 `rdd.foreach` 的任务函数中，就优先这样做。重复运行 Action 会继续更新同一个累加器；要分开统计，可以为每次运行创建新的累加器。
+**内置累加器**：`longAccumulator`、`doubleAccumulator` 等，适合简单计数
+
+**自定义累加器**：继承 `AccumulatorV2`，当内置累加器无法满足需求时，就需要自定义 `AccumulatorV2`。常见场景：
+
+| 场景                 | 为什么内置不够                       | 自定义方案                                                                   |
+| ------------------ | ----------------------------- | ----------------------------------------------------------------------- |
+| **求平均值**​          | 需要同时维护总和和计数                   | `AverageAccumulator extends AccumulatorV2[Double, (Double, Long)]`      |
+| **求中位数/百分位数**​     | 需要收集所有值或维护近似结构                | 自定义 `MedianAccumulator`，内部用 `ArrayBuffer` 或 `TDigest`                   |
+| **TopN 统计**​       | 需要维护一个有序集合                    | `TopNAccumulator extends AccumulatorV2[T, List[T]]`，内部用 `PriorityQueue` |
+| **错误日志收集(去重)**     | `collectionAccumulator` 会重复收集 | 自定义 `SetAccumulator`，内部用 `HashSet`                                      |
+| **多维度计数(如 PV/UV)** | 需要同时维护多个指标                    | `StatsAccumulator extends AccumulatorV2[Event, Stats]`                  |
+| **自定义聚合逻辑**​       | 业务特定的合并规则                     | 实现 `add` 和 `merge` 方法                                                   |
 
 ## 1.3 广播变量
 
-Spark 会[自动广播同一个 Stage 内多个 Task 共用的序列化数据](https://spark.apache.org/docs/3.5.7/rdd-programming-guide.html#broadcast-variables)，而不是为每个 Task 单独传输一份完整的闭包数据。不过，Task 执行前仍要反序列化这些数据；大对象如果被多个 Stage 捕获，也可能随不同 Stage 重复分发。
+**闭包序列化机制**：当 Spark 将函数发送到 Executor 时，函数捕获的所有变量都会被**序列化一份拷贝**发送到每个 Task。Task 执行前要反序列化这些数据。
 
-举个例子，假设我们有：
-
-- 一个包含一亿条订单记录的 RDD，如`(1, 101)`。
-
-- 一个包含十万个商品 ID 和商品分类的字典，如 `101 -> "Electronics"`。
-
-我们希望在处理每条订单时，根据商品 ID 查找对应的商品分类，例如用 `101` 查到 `"Electronics"`。最直接的做法是把商品字典作为普通外部变量，在 `map()` 中使用。
+举个例子，假设有一个 **100MB 的黑名单规则文件**，你需要在 `map` 中判断每条记录是否在黑名单里：
 
 ```scala
-// 商品分类的字典
-val productDict = Map(
-  101 -> "Electronics",
-  102 -> "Books",
-  103 -> "Clothing"
-)
-// 订单记录
-val orders = sc.parallelize(
-  Seq(
-    (1, 101),
-    (2, 103),
-    (3, 102)
-  )
-)
-
-val result = orders.map { case (orderId, productId) =>
-  val category = productDict.get(productId)
-  (orderId, productId, category)
-}
-
-result.collect().foreach(println)
+val blacklist = Source.fromFile("blacklist.txt").mkString  // 100MB 字符串
+rdd.map(record => {
+  if (blacklist.contains(record)) "BLOCKED" else "OK"
+}).collect()
 ```
 
-字典小时，直接捕获通常就够了。如果 `productDict` 有数 MB，频繁反序列化就会带来开销；如果多个 Stage 都要使用这份字典，也值得显式广播以便复用。
+**问题来了：**
 
-### 1.3.1 使用广播变量
+- 如果 RDD 有 100 个分区 → 生成 100 个 Task
+- 每个 Task 都会收到一份 **100MB 的 `blacklist` 副本**
+- 网络传输总量 = 100 × 100MB = **10GB**
+- 每个 Executor 如果有 2 个 Core（跑 2 个 Task），光黑名单就占用 200MB 内存
 
-**广播变量**让 Task 复用大型只读数据。`sc.broadcast` 返回 `org.apache.spark.broadcast.Broadcast[T]` 句柄，Task 捕获这个句柄并通过 `.value` 按需访问数据。Spark 使用类似 BitTorrent 的机制分发数据。
+**这就是广播变量要解决的问题：让每个 Executor 只缓存一份只读数据，Task 共享这份数据。**
+
+### 1.3.1 普通闭包变量 vs 广播变量
+
+| 对比维度 | 普通闭包变量                    | 广播变量                                 |
+| ---- | ------------------------- | ------------------------------------ |
+| 分发粒度 | **Task 级别**（每个 Task 一份副本） | **Executor 级别**（每个 Executor 一份）      |
+| 网络开销 | 分区数 × 变量大小                | Executor 数 × 变量大小（实际更少，见 Torrent 机制） |
+| 内存占用 | 每个 Task 各占一份              | 每个 Executor 只占一份，Task 共享             |
+| 可变性  | 不可变（副本修改不影响 Driver）       | **只读**（Driver 端可更新，但需手动处理）           |
+
+### 1.3.2 底层原理
+
+#### Torrent 广播机制
+
+Spark 的广播变量默认使用 **TorrentBroadcast**（类似 BitTorrent 下载协议），核心思想是 **P2P 分发**。而不是简单的 Driver 单点推送。
+
+| 方式                 | 流程                              | 缺点                          |
+| ------------------ | ------------------------------- | --------------------------- |
+| **传统广播**（已废弃）      | Driver 把数据发给每个 Executor         | Driver 带宽成为瓶颈，Executor 越多越慢 |
+| **Torrent 广播**（默认） | Driver 先把数据分块，Executor 下载块后互相传播 | 负载分散，扩展性好                   |
+
+```mermaid
+flowchart TD
+    Driver["Driver<br/>将变量分块（Block）<br/>存入 BlockManager"]
+    E1["Executor 1<br/>下载 Block 1,2"]
+    E2["Executor 2<br/>下载 Block 2,3"]
+    E3["Executor 3<br/>从 E1/E2 获取 Block"]
+    
+    Driver -->|"分块1"| E1
+    Driver -->|"分块2"| E1
+    Driver -->|"分块2"| E2
+    Driver -->|"分块3"| E2
+    E1 -->|"已有Block分享"| E3
+    E2 -->|"已有Block分享"| E3
+    
+    classDef green fill:#d5f5e3,stroke:#27ae60
+    class E1,E2,E3 green
+```
+
+**步骤拆解：**
+
+1. **Driver 端分块**：Driver 将广播变量序列化成多个小块（默认 4MB 一块），存入自己的 **BlockManager**（Driver 也有 BlockManager）。
+2. **Executor 请求**：当 Task 第一次需要广播变量时，Executor 的 BlockManager 会向 Driver 请求所需的块。
+3. **Executor 互相传播**：一旦某个 Executor 下载了某个块，其他 Executor 可以从它那里获取该块（类似 BT 下载中的“做种”）。
+4. **本地组装**：Executor 拿到所有块后，在本地反序列化组装成完整变量，缓存到 BlockManager 中。
+5. **Task 共享**：同一个 Executor 内的所有 Task 直接从 BlockManager 内存中读取广播变量，无需再次下载。
+
+这样 Driver 不再是单点瓶颈，随着 Executor 增多，分发速度反而可能加快（因为更多节点可以分享数据）。这在大规模集群（几百个节点）中优势极其明显。
+
+#### 广播变量的生命周期
+
+| 阶段      | 发生位置                  | 做了什么                                                  |
+| ------- | --------------------- | ----------------------------------------------------- |
+| **创建**​ | Driver                | `sc.broadcast(data)` → 序列化分块 → 存入 Driver BlockManager |
+| **分发**​ | Executor 间            | Task 首次访问时触发下载，通过 Torrent 机制从 Driver 或其他 Executor 获取块 |
+| **缓存**​ | Executor BlockManager | 反序列化后缓存，后续 Task 直接读取                                  |
+| **销毁**​ | Driver 或手动            | `unpersist()` 释放内存，或 SparkContext 停止时自动清理             |
+
+### 1.3.3 广播变量的使用
 
 ```scala
-// 商品分类的字典
-val productDict = Map(
-  101 -> "Electronics",
-  102 -> "Books",
-  103 -> "Clothing"
-)
+// 1. 在 Driver 端创建广播变量
+val blacklist = Set("spam", "fraud", "bot")
+val bcBlacklist = sc.broadcast(blacklist) //关键代码
 
-// Driver 根据字典创建广播变量
-val broadcastDict = sc.broadcast(productDict) //关键代码
-// 订单记录
-val orders = sc.parallelize(
-  Seq(
-    (1, 101),
-    (2, 103),
-    (3, 102)
-  ),
-  2
-)
+// 2. 在 Task 中读取（通过 .value）
+val result = rdd.filter(record => {
+  val black = bcBlacklist.value  // 从 Executor BlockManager 读取
+  !black.contains(record)
+}).collect()
 
-val result = orders.map { case (orderId, productId) =>
-  val category = broadcastDict.value.get(productId) //关键代码
-  (orderId, productId, category)
-}
-
-result.collect().foreach(println)
+// 3. 使用完毕后释放（可选，但推荐）
+// 如果缓存被释放，后续访问可能需要重新获取，所以不保证每个 Executor 只接收一次。
+bcBlacklist.unpersist()
+// 如果确定后续不会再使用，就执行永久销毁 broadcastDict.destroy() 使其不能继续使用
 ```
 
 这里的关键代码是：
 
 ```scala
-val broadcastDict = sc.broadcast(productDict)
+val bcBlacklist = sc.broadcast(blacklist)
 ```
 
 以及 Executor 端的：
 
 ```scala
-broadcastDict.value
+val black = bcBlacklist.value
 ```
 
-同一个广播变量可以跨 Stage 使用。同一 Executor 上的多个 Task 通常可以复用本地缓存的广播值；如果缓存被释放，后续访问可能需要重新获取，所以不保证每个 Executor 只接收一次。
+同一个广播变量可以跨 Stage 使用。同一 Executor 上的多个 Task 通常可以复用本地缓存的广播值；
 
 广播值应视为只读：不要修改广播时传入的原对象，也不要修改 `.value` 返回的可变对象。同一个 Executor 上的 Task 可能共享本地缓存的对象，而这些修改不会同步到其他 Executor。
 
-### 1.3.2 释放广播变量
+#### 与 mapPartitions结合（生产环境经典组合）
 
-当不再需要广播数据时，可以执行：
+```scala
+// 广播一个配置对象
+val config = Map("threshold" -> 100, "enableFilter" -> true)
+val bcConfig = sc.broadcast(config)
 
-```
-broadcastDict.unpersist()
-```
-
-释放 Executor 端缓存的广播数据；之后仍可按需重新获取。
-
-如果确定后续不会再使用：
-
-```
-broadcastDict.destroy()
+rdd.mapPartitions(iter => {
+  // 每个分区（Task）只读取一次广播变量
+  val threshold = bcConfig.value("threshold")
+  iter.filter(_ > threshold)
+})
 ```
 
-这会永久销毁该广播变量，使其不能继续使用。
+**优势**：广播变量在 Executor 级别共享，`mapPartitions` 在 Task 级别复用，两者结合实现 **零重复数据传输 + 零重复对象创建**。
+
+#### 更新机制
+
+Spark 的广播变量是**不可变的**。如果需要更新广播变量（如每天更新的黑名单），必须手动处理：
+
+```scala
+// 旧版本
+bcBlacklist.unpersist()  // 释放所有 Executor 上的缓存
+// 创建新广播变量
+val newBc = sc.broadcast(newBlacklist)
+```
+
+**注意**：在 `unpersist()` 和重新广播之间，正在运行的 Task 可能还在用旧值，所以更新广播变量通常用于**新启动的 Stage**，而不是正在运行的 Task。
+
+### 1.3.4 使用建议
+
+| 坑点                    | 说明                                                 | 正确做法                                   |
+| --------------------- | -------------------------------------------------- | -------------------------------------- |
+| **广播变量不能太大**​         | 默认最大 8GB（由 `spark.broadcast.blockSize` 控制），过大会 OOM | 超过 1GB 考虑用分布式缓存（如 Redis、Alluxio）       |
+| **广播后不能修改**​          | `.value` 返回的是只读引用，修改无效                             | 需要更新时：`unpersist()` → 重新 `broadcast()` |
+| **不要在 Driver 端频繁创建**​ | 每次 `broadcast()` 都会触发一次分发                          | 一个变量只广播一次，多处复用                         |
+| **序列化性能**​            | 广播变量会被序列化，复杂对象序列化慢                                 | 尽量广播简单结构（Map、Set、数组）                   |
+| **与闭包变量的混淆**​         | 如果变量很小（< 10KB），直接闭包捕获可能更快                          | 小变量无需广播，广播有管理开销                        |
 
 # 2、基于分区的操作
 
@@ -882,7 +1056,7 @@ rdd.pipe(
 
 ### 3.3.1 核心链路：分区 → 子进程 → 双向管道
 
-```plain text
+```plain
 RDD (N个Partition，通常是 RDD[String])
       ↓
    pipe(command, env)  构建一个 PipeRDD
